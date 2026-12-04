@@ -70,7 +70,7 @@ type IdentityResetResult struct {
 	ZenKeys         int `json:"zen_keys"`
 	GoKeys          int `json:"go_keys"`
 	AnonymousExits  int `json:"anonymous_exits"`
-	RotationGroups  int `json:"rotation_model_pauses"`
+	RotationPauses  int `json:"rotation_model_pauses"`
 	RebindRequested int `json:"rebind_requested"`
 }
 
@@ -106,7 +106,7 @@ func (m *RuntimeController) ResetIdentity() (IdentityResetResult, error) {
 	res.AnonymousExits = g.anonymous.ClearCooldowns()
 	g.anonWallCount.Store(0)
 	g.anonWallLastAt.Store(0)
-	res.RotationGroups = g.rotation.ClearPauses()
+	res.RotationPauses = g.rotation.ClearPauses()
 	if g.tpRebind != nil && g.cfg.TetherPool.Enabled {
 		for _, pool := range []*upstreamNodes{g.zenNodes, g.goNodes} {
 			for _, node := range pool.nodes {
@@ -120,7 +120,7 @@ func (m *RuntimeController) ResetIdentity() (IdentityResetResult, error) {
 	}
 	m.logger.Info("identity reset applied", "component", "gateway", "event", "identity_reset",
 		"models", res.Models, "zen_keys", res.ZenKeys, "go_keys", res.GoKeys,
-		"anonymous_exits", res.AnonymousExits, "rotation_model_pauses", res.RotationGroups, "rebind_requested", res.RebindRequested)
+		"anonymous_exits", res.AnonymousExits, "rotation_model_pauses", res.RotationPauses, "rebind_requested", res.RebindRequested)
 	return res, nil
 }
 

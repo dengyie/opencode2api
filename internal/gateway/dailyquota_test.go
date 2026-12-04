@@ -63,35 +63,54 @@ func TestNextQuotaProbeAt(t *testing.T) {
 }
 
 // ClearCooldowns resets quota/cooldown state but leaves a live credential
-// quarantine alone, so the operator reset never re-hammers a dead key.
+// quarantine alone, so the operator reset never re-hammers a dead key. For the
+// keys it clears it also zeroes the credential streak and any pending eviction.
 func TestUpstreamClearCooldownsKeepsCredentialQuarantine(t *testing.T) {
 	pool := testKeyPool(3, 10*time.Minute)
 	pool.credentialQuarantine = time.Hour
 	pool.MarkFailure(pool.nodes[0], quotaResponse("3600"), nil)                     // quota-walled
 	pool.MarkFailure(pool.nodes[1], credResponse(http.StatusUnauthorized, ""), nil) // quarantined
 	pool.MarkFailure(pool.nodes[2], quotaResponse("1800"), nil)                     // quota-walled
+	// A near-death key (streak one short of eviction) that is not currently
+	// quarantined must be reset cleanly, never evicted right after a reset.
+	pool.nodes[0].credStreak.Store(4)
+	pool.nodes[0].evictAt.Store(time.Now().Add(time.Hour).UnixNano())
+	// A quarantined key keeps its streak untouched.
+	pool.nodes[1].credStreak.Store(3)
 
 	if cleared := pool.ClearCooldowns(); cleared != 2 {
 		t.Fatalf("ClearCooldowns = %d, want 2 (the quarantined key stays)", cleared)
 	}
 	for _, i := range []int{0, 2} {
-		if pool.nodes[i].quotaUntil.Load() != 0 || pool.nodes[i].cooldownUntil.Load() != 0 {
+		n := pool.nodes[i]
+		if n.quotaUntil.Load() != 0 || n.cooldownUntil.Load() != 0 {
 			t.Fatalf("node %d must be cleared", i)
 		}
+		if n.credStreak.Load() != 0 || n.evictAt.Load() != 0 {
+			t.Fatalf("node %d streak/eviction must be reset, got streak=%d evictAt=%d", i, n.credStreak.Load(), n.evictAt.Load())
+		}
 	}
-	if pool.nodes[1].credUntil.Load() == 0 || pool.nodes[1].cooldownUntil.Load() == 0 {
+	if q := pool.nodes[1]; q.credUntil.Load() == 0 || q.cooldownUntil.Load() == 0 {
 		t.Fatal("the quarantined key must keep its quarantine")
+	}
+	if pool.nodes[1].credStreak.Load() != 3 {
+		t.Fatalf("the quarantined key must keep its streak, got %d", pool.nodes[1].credStreak.Load())
 	}
 }
 
-// ClearCooldowns resets every anonymous exit's cooldown so the lane re-admits
-// traffic immediately.
+// ClearCooldowns resets every anonymous exit's cooldown and closes the lane
+// breaker so the lane re-admits traffic immediately.
 func TestAnonymousClearCooldowns(t *testing.T) {
-	pool := &anonymousNodes{cooldown: time.Second}
+	pool := &anonymousNodes{cooldown: time.Second, backoff: anonymousBackoff{threshold: 1}}
 	for i := 0; i < 3; i++ {
 		pool.nodes = append(pool.nodes, &anonymousNode{})
 		pool.MarkFailure(pool.nodes[i], quotaResponse("3600"), nil)
 	}
+	// Trip the breaker as a wall would.
+	pool.breakerUntil.Store(time.Now().Add(time.Hour).UnixNano())
+	pool.breakerStrikes.Store(2)
+	pool.consecutive.Store(3)
+
 	if cleared := pool.ClearCooldowns(); cleared != 3 {
 		t.Fatalf("ClearCooldowns = %d, want 3", cleared)
 	}
@@ -99,5 +118,8 @@ func TestAnonymousClearCooldowns(t *testing.T) {
 		if node.cooldownUntil.Load() != 0 || node.failures.Load() != 0 {
 			t.Fatalf("exit %d must be cleared", i)
 		}
+	}
+	if pool.breakerUntil.Load() != 0 || pool.breakerStrikes.Load() != 0 || pool.consecutive.Load() != 0 {
+		t.Fatal("the lane breaker and strike history must be cleared")
 	}
 }

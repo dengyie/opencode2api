@@ -433,8 +433,13 @@ func (p *anonymousNodes) MarkFailure(node *anonymousNode, resp *http.Response, e
 // ClearCooldowns resets every exit's failure and cooldown state so the
 // anonymous lane re-admits traffic immediately. Used by the operator
 // Reset-identity action after the daily free-tier window resets (00:00 UTC):
-// our own cooldowns must not outlive the upstream wall. Returns how many exits
-// it cleared.
+// our own cooldowns must not outlive the upstream wall. It also closes the lane
+// breaker and forgets the strike history — a tripped breaker keeps
+// anonymousLaneAvailable() false, which would let the quota pre-check block
+// every request even after the reset. That breaker is our own timer, not an
+// upstream verdict, so clearing each exit's cooldown plus the breaker is safe
+// (per-exit proxy.blockedUntil, a real upstream IP-block verdict, is kept).
+// Returns how many exits it cleared.
 func (p *anonymousNodes) ClearCooldowns() int {
 	if p == nil {
 		return 0
@@ -448,6 +453,10 @@ func (p *anonymousNodes) ClearCooldowns() int {
 		node.cooldownUntil.Store(0)
 		cleared++
 	}
+	p.breakerUntil.Store(0)
+	p.breakerStrikes.Store(0)
+	p.consecutive.Store(0)
+	p.probing.Store(false)
 	return cleared
 }
 
@@ -996,7 +1005,11 @@ func (p *upstreamNodes) MarkListingSuccess(node *upstreamNode) {
 // bookkeeping must not outlive the upstream wall. A key still inside a
 // credential quarantine (credUntil in the future) is left untouched — a dead
 // key's 401/403 is not a quota window, and clearing it would only re-hammer
-// the upstream with a rejected credential. Returns how many keys it cleared.
+// the upstream with a rejected credential. For the keys it does clear it also
+// zeroes the credential streak and any pending eviction, so a key that happened
+// to be one rejection short of death is not evicted moments after an operator
+// reset (a genuinely dead key re-accumulates the streak from live traffic).
+// Returns how many keys it cleared.
 func (p *upstreamNodes) ClearCooldowns() int {
 	if p == nil {
 		return 0
@@ -1007,7 +1020,8 @@ func (p *upstreamNodes) ClearCooldowns() int {
 		if node.credUntil.Load() > now {
 			continue
 		}
-		if node.cooldownUntil.Load() == 0 && node.quotaUntil.Load() == 0 && node.failures.Load() == 0 {
+		if node.cooldownUntil.Load() == 0 && node.quotaUntil.Load() == 0 && node.failures.Load() == 0 &&
+			node.credStreak.Load() == 0 && node.evictAt.Load() == 0 {
 			continue
 		}
 		node.failures.Store(0)
@@ -1015,6 +1029,8 @@ func (p *upstreamNodes) ClearCooldowns() int {
 		node.quotaUntil.Store(0)
 		node.probeNextAt.Store(0)
 		node.rebindFiredAt.Store(0)
+		node.credStreak.Store(0)
+		node.evictAt.Store(0)
 		cleared++
 	}
 	return cleared

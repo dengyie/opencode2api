@@ -191,7 +191,14 @@ func (g *Gateway) probeQuotaKey(ctx context.Context, nodes *upstreamNodes, node 
 	} else {
 		g.logger.Debug("quota probe inconclusive", "component", "upstream", "event", "quota_probe_inconclusive", "tier", tier, "key_id", config.KeyDisplayID(node.key), "reason", result.reason)
 	}
-	rescheduleForQuota()
+	// Back off toward the wall's reopen time only while still on the daily
+	// free-usage wall; any other failure (credential-dead, transport, timeout)
+	// keeps the plain interval so recovery detection is not stretched.
+	if result.reason == "http_429" {
+		rescheduleForQuota()
+	} else {
+		reschedule()
+	}
 }
 
 // noteReasoningObservation records live reasoning behavior for one model,
