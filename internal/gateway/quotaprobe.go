@@ -104,6 +104,13 @@ func (g *Gateway) probeQuotaKey(ctx context.Context, nodes *upstreamNodes, node 
 	reschedule := func() {
 		node.probeNextAt.Store(time.Now().Add(interval).UnixNano())
 	}
+	// rescheduleForQuota stretches the next quota probe toward the wall's
+	// reopen time (00:00 UTC) instead of the fixed interval, so a key walled by
+	// the daily free-usage limit is not re-probed dozens of times per window.
+	rescheduleForQuota := func() {
+		until := time.Unix(0, node.quotaUntil.Load())
+		node.probeNextAt.Store(nextQuotaProbeAt(time.Now(), until, interval).UnixNano())
+	}
 	model, protocol, ok := g.quotaProbeModel(nodes == g.zenNodes)
 	if !ok {
 		// Nothing to probe with yet (catalog still empty at startup); try
@@ -184,7 +191,7 @@ func (g *Gateway) probeQuotaKey(ctx context.Context, nodes *upstreamNodes, node 
 	} else {
 		g.logger.Debug("quota probe inconclusive", "component", "upstream", "event", "quota_probe_inconclusive", "tier", tier, "key_id", config.KeyDisplayID(node.key), "reason", result.reason)
 	}
-	reschedule()
+	rescheduleForQuota()
 }
 
 // noteReasoningObservation records live reasoning behavior for one model,

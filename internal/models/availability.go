@@ -214,10 +214,65 @@ func (s *AvailabilityRegistry) Record(model string, generation uint64, success b
 	interval := FreeModelCheckInterval
 	if !success && reason == "model_unavailable" {
 		interval = FailedModelCheckInterval
+	} else if !success && isDailyQuotaReason(reason) {
+		// A free-usage 429 is the free tier's daily allowance, which upstream
+		// resets at 00:00 UTC (observed retry-after ≈ time to UTC midnight).
+		// Schedule the recheck for that reset, not the hourly cadence, so the
+		// model returns the moment the window reopens without probing a
+		// known-walled model every hour.
+		interval = untilNextUTCMidnight(now)
 	}
 	item.NextCheck = now.Add(interval)
 	s.items[model] = item
 	return s.saveLocked()
+}
+
+// isDailyQuotaReason reports whether a probe failure names the free tier's
+// daily usage wall rather than a transient error. The probe loop records a 429
+// as "http_429".
+func isDailyQuotaReason(reason string) bool {
+	return reason == "http_429"
+}
+
+// untilNextUTCMidnight returns how long until the next 00:00 UTC, clamped to a
+// one-minute floor so a recheck scheduled just before midnight still fires
+// promptly.
+func untilNextUTCMidnight(now time.Time) time.Duration {
+	now = now.UTC()
+	next := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).Add(24 * time.Hour)
+	if d := next.Sub(now); d > time.Minute {
+		return d
+	}
+	return time.Minute
+}
+
+// ResetAll clears every model's disabled flag and recheck backoff and makes
+// each automatic model due for an immediate probe, bumping its generation so
+// probes already in flight are discarded. Manual control is preserved: a model
+// the operator pinned is left as they set it. It returns how many records it
+// changed. The operator Reset-identity action calls this after the daily
+// free-tier window resets (00:00 UTC) so the gateway re-admits traffic at once
+// instead of waiting out its own hourly/daily backoff.
+func (s *AvailabilityRegistry) ResetAll(now time.Time) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := 0
+	for model, item := range s.items {
+		if item.Manual {
+			continue
+		}
+		if !item.Disabled && item.Reason == "" && item.NextCheck.IsZero() {
+			continue
+		}
+		item.Disabled = false
+		item.Reason = ""
+		item.Channel = ""
+		item.NextCheck = now
+		item.Generation++
+		s.items[model] = item
+		changed++
+	}
+	return changed, s.saveLocked()
 }
 
 // saveLocked rewrites the registry file through a temporary file and a rename.

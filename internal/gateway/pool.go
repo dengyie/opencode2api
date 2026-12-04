@@ -388,17 +388,27 @@ func (p *anonymousNodes) RestoreProxy(proxy *proxyTransport) int {
 // anonymous lane to the same 8x ceiling as its exponential backoff. The lane
 // is rate limited per exit IP, and a cooling node is reached only through the
 // cursor's fallback: after every eligible node, and not at all while #pool
-// transports are present, since the cursor then keeps cycling those. A quota
-// response asking for hours would keep the exit demoted long after a network
-// change gave it a fresh allowance. Key lanes keep honoring Retry-After in
-// full.
+// transports are present, since the cursor then keeps cycling those. Key
+// lanes keep honoring Retry-After in full.
 const maxAnonymousRetryAfterMultiplier = 8
+
+// maxAnonymousQuotaCooldown bounds a 429 free-usage wall on the anonymous
+// lane. Unlike the ordinary transport cap above, a 429 names the free tier's
+// daily quota window, which upstream resets at 00:00 UTC and can be hours
+// away (production observed retry-after ~20835s ≈ time to UTC midnight).
+// Honoring it keeps a walled exit out of the cursor instead of re-walking it
+// every couple of minutes, which only burns the remaining exit budget and adds
+// 429 noise. Bounded so a pathological header cannot park an exit for days;
+// the operator Reset-identity action clears it immediately.
+const maxAnonymousQuotaCooldown = 26 * time.Hour
 
 // MarkFailure cools node down after an error or a 401, 403, 429 or 5xx
 // response; any other response leaves it untouched, and #pool nodes are never
-// cooled. The cooldown doubles with each consecutive failure, from the
-// base cooldown up to 8x, and a longer Retry-After extends it up to that same
-// 8x ceiling.
+// cooled. The cooldown doubles with each consecutive failure, from the base
+// cooldown up to 8x. A non-429 Retry-After extends it up to that same 8x
+// ceiling; a 429 free-usage wall is a daily quota window (resets at 00:00 UTC)
+// and is honored in full up to maxAnonymousQuotaCooldown, so a spent exit is
+// not re-walked every couple of minutes.
 func (p *anonymousNodes) MarkFailure(node *anonymousNode, resp *http.Response, err error) {
 	if node == nil || (node.proxy != nil && node.proxy.pool) {
 		return
@@ -410,10 +420,35 @@ func (p *anonymousNodes) MarkFailure(node *anonymousNode, resp *http.Response, e
 	delay := p.cooldown * time.Duration(1<<min(failures-1, 3))
 	if resp != nil {
 		if retryAfter := parseRetryAfter(resp.Header.Get("Retry-After")); retryAfter > delay {
-			delay = min(retryAfter, p.cooldown*maxAnonymousRetryAfterMultiplier)
+			if resp.StatusCode == http.StatusTooManyRequests {
+				delay = min(retryAfter, maxAnonymousQuotaCooldown)
+			} else {
+				delay = min(retryAfter, p.cooldown*maxAnonymousRetryAfterMultiplier)
+			}
 		}
 	}
 	node.cooldownUntil.Store(time.Now().Add(delay).UnixNano())
+}
+
+// ClearCooldowns resets every exit's failure and cooldown state so the
+// anonymous lane re-admits traffic immediately. Used by the operator
+// Reset-identity action after the daily free-tier window resets (00:00 UTC):
+// our own cooldowns must not outlive the upstream wall. Returns how many exits
+// it cleared.
+func (p *anonymousNodes) ClearCooldowns() int {
+	if p == nil {
+		return 0
+	}
+	cleared := 0
+	for _, node := range p.nodes {
+		if node.cooldownUntil.Load() == 0 && node.failures.Load() == 0 {
+			continue
+		}
+		node.failures.Store(0)
+		node.cooldownUntil.Store(0)
+		cleared++
+	}
+	return cleared
 }
 
 func (p *proxyTransports) hasHealthy() bool {
@@ -955,6 +990,36 @@ func (p *upstreamNodes) MarkListingSuccess(node *upstreamNode) {
 	// only MarkSuccess may clear them.
 }
 
+// ClearCooldowns resets every key's failure, quota and quota-probe state so the
+// pool re-admits traffic immediately. Used by the operator Reset-identity
+// action after the daily free-tier window resets (00:00 UTC): our own
+// bookkeeping must not outlive the upstream wall. A key still inside a
+// credential quarantine (credUntil in the future) is left untouched — a dead
+// key's 401/403 is not a quota window, and clearing it would only re-hammer
+// the upstream with a rejected credential. Returns how many keys it cleared.
+func (p *upstreamNodes) ClearCooldowns() int {
+	if p == nil {
+		return 0
+	}
+	now := time.Now().UnixNano()
+	cleared := 0
+	for _, node := range p.nodes {
+		if node.credUntil.Load() > now {
+			continue
+		}
+		if node.cooldownUntil.Load() == 0 && node.quotaUntil.Load() == 0 && node.failures.Load() == 0 {
+			continue
+		}
+		node.failures.Store(0)
+		node.cooldownUntil.Store(0)
+		node.quotaUntil.Store(0)
+		node.probeNextAt.Store(0)
+		node.rebindFiredAt.Store(0)
+		cleared++
+	}
+	return cleared
+}
+
 // MarkFailure cools node down after an error or a 401, 403, 429 or 5xx
 // response; any other response leaves it untouched. The cooldown doubles with
 // each consecutive failure, from the base cooldown up to 8x, and an upstream
@@ -975,6 +1040,9 @@ func (p *upstreamNodes) MarkFailure(node *upstreamNode, resp *http.Response, err
 	case resp != nil && resp.StatusCode == http.StatusTooManyRequests:
 		node.quotaUntil.Store(until.UnixNano())
 		if p.quotaProbeInterval > 0 {
+			// One quick probe after the wall hits detects an early lift; if it
+			// is still walled, probeQuotaKey backs off toward the window's
+			// reopen time instead of hammering the wall every interval.
 			node.probeNextAt.Store(time.Now().Add(p.quotaProbeInterval).UnixNano())
 		}
 	case resp != nil && p.credentialQuarantine > 0 && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden):
@@ -1010,6 +1078,33 @@ func (p *upstreamNodes) cooldownFor(node *upstreamNode, resp *http.Response, err
 		}
 	}
 	return delay
+}
+
+// maxQuotaProbeGap bounds how long the quota probe waits between tests of a
+// walled key. The 429 free-usage wall lasts until the daily window resets
+// (hours away), so probing every quota_probe_interval (default 10m) hammers the
+// wall dozens of times per key per window. We probe no sooner than the
+// configured interval, no later than the wall's own reopen time, and at most
+// this far apart so an early lift is still caught.
+const maxQuotaProbeGap = 2 * time.Hour
+
+// nextQuotaProbeAt returns when the quota probe should next test a key that
+// just hit a 429. It never fires before now+interval (respect the configured
+// probe cadence), never after the wall's reopen time, and never leaves a gap
+// longer than maxQuotaProbeGap.
+func nextQuotaProbeAt(now, quotaUntil time.Time, interval time.Duration) time.Time {
+	next := now.Add(interval)
+	if quotaUntil.After(next) {
+		// The wall is farther out than the configured cadence: stretch the gap
+		// toward the reopen time, but never past the probe ceiling.
+		capped := now.Add(maxQuotaProbeGap)
+		if quotaUntil.Before(capped) {
+			next = quotaUntil
+		} else {
+			next = capped
+		}
+	}
+	return next
 }
 
 // QuotaCooledNodes returns the pool's keys that are currently quota-cooled.

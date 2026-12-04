@@ -21,6 +21,25 @@ func (a *Server) handleProbeModels(w http.ResponseWriter, r *http.Request) {
 	a.handleAvailability(w, r)
 }
 
+// handleResetIdentity clears the gateway's derived free-tier state — availability
+// disables, per-key quota/cooldown/probe bookkeeping, anonymous exit cooldowns,
+// the empirical wall signal and rotation pauses — and asks TetherPool to refresh
+// each key's exit. It is the operator's "new install" action after the upstream
+// daily quota window resets (00:00 UTC). It answers with the refreshed
+// availability list plus a count of what it cleared.
+func (a *Server) handleResetIdentity(w http.ResponseWriter, r *http.Request) {
+	result, err := a.manager.ResetIdentity()
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "reset_identity_failed", a.manager.Redact(err.Error()))
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"result":       result,
+		"availability": a.manager.AvailabilitySnapshot(),
+	})
+}
+
 // handleRestoreModel returns a disabled free model to manual control, which
 // re-enables it and keeps automatic probes from disabling it again. It answers
 // with the refreshed availability list.

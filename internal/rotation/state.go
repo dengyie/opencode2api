@@ -302,6 +302,27 @@ func (m *Manager) Fail(t Token, pause time.Duration, reason string) {
 	m.saveLocked()
 }
 
+// ClearPauses lifts every model's pause across all groups, so a rotation that
+// paused a model for a now-expired quota window returns to service. It does
+// not change Current or Order, and persists only when something was lifted.
+// Returns the number of model pauses it cleared.
+func (m *Manager) ClearPauses() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cleared := 0
+	for _, g := range m.state.Groups {
+		if g == nil {
+			continue
+		}
+		cleared += len(g.Paused)
+		g.Paused = map[string]time.Time{}
+	}
+	if cleared > 0 {
+		m.saveLocked()
+	}
+	return cleared
+}
+
 // Manual makes model the Current of group id at an operator's request and
 // lifts its pause. The model must be in the group's order and available. It
 // fails when the new state cannot be persisted.
